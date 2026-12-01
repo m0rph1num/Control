@@ -70,11 +70,11 @@ export const api = isDemoRuntime()
   protectionStatus: () => invoke<ProtectionSnapshot>("protection_status"),
   protectionSnapshot: () => invoke<ProtectionSnapshot>("protection_snapshot"),
   protectionStart: (strategyValue: string) =>
-    invoke<string>("protection_start", { strategyValue }),
+    invoke<ProtectionSnapshot>("protection_start", { strategyValue }),
 
   protectionApply: (strategyValue: string) =>
     invoke<boolean>("protection_apply", { strategyValue }),
-  protectionStop: () => invoke<string>("protection_stop"),
+  protectionStop: () => invoke<ProtectionSnapshot>("protection_stop"),
   operationsList: () => invoke<OperationSnapshot[]>("operations_list"),
   operationsCancel: (operationId: string) =>
     invoke<boolean>("operations_cancel", { operationId }),

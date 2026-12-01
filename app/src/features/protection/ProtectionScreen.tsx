@@ -113,13 +113,13 @@ export function ProtectionScreen() {
     if (!pending) return;
     const timer = window.setTimeout(() => {
       if (pendingToast.current === null) return;
-      toast.warning("Состояние не подтвердилось", {
+      toast.warning("Операция занимает дольше обычного", {
         ...(pendingToast.current === null ? {} : { id: pendingToast.current }),
-        description: "Откройте журнал и проверьте, не блокирует ли запуск антивирус",
+        description: "Проверьте журнал: возможно, запуск блокирует антивирус или служба zapret",
       });
       pendingToast.current = null;
       setPending(null);
-    }, 60_000);
+    }, 90_000);
     return () => window.clearTimeout(timer);
   }, [pending]);
 
@@ -160,8 +160,13 @@ export function ProtectionScreen() {
     pendingToast.current = toast.loading("Запускаю защиту…");
     setPending("start");
     try {
-      await api.protectionStart(selected);
-      await sync();
+      const result = await api.protectionStart(selected);
+      applySnapshot(result);
+      if (pendingToast.current !== null) {
+        toast.success("Защита запущена", { id: pendingToast.current });
+        pendingToast.current = null;
+      }
+      setPending(null);
     } catch (e) {
       if (pendingToast.current !== null) {
         toast.error("Не удалось запустить", {
@@ -171,6 +176,7 @@ export function ProtectionScreen() {
         pendingToast.current = null;
       }
       setPending(null);
+      await sync();
     }
   };
 
@@ -179,8 +185,13 @@ export function ProtectionScreen() {
     pendingToast.current = toast.loading("Останавливаю…");
     setPending("stop");
     try {
-      await api.protectionStop();
-      await sync();
+      const result = await api.protectionStop();
+      applySnapshot(result);
+      if (pendingToast.current !== null) {
+        toast.success("Защита остановлена", { id: pendingToast.current });
+        pendingToast.current = null;
+      }
+      setPending(null);
     } catch (e) {
       if (pendingToast.current !== null) {
         toast.error("Не удалось остановить", {
@@ -190,6 +201,7 @@ export function ProtectionScreen() {
         pendingToast.current = null;
       }
       setPending(null);
+      await sync();
     }
   };
 
@@ -266,7 +278,7 @@ export function ProtectionScreen() {
             {!active && !transitioning && (
               <Button
                 onClick={() => void start()}
-                disabled={!selected || pending !== null}
+                disabled={!selected || pending !== null || snapState === "external_instance"}
                 size="lg"
                 className="gap-2"
               >

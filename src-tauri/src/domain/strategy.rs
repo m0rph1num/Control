@@ -56,7 +56,10 @@ pub fn parse_strategy_args(content: &str, dir: &Path, game_mode: GameFilterMode)
     for raw_line in content.lines() {
         let line = raw_line.trim().trim_end_matches('\r');
         if let Some(idx) = line.find("winws.exe") {
-            let part = line[idx + "winws.exe".len()..].trim();
+            let part = line[idx + "winws.exe".len()..]
+                .trim_start()
+                .trim_start_matches('"')
+                .trim_start();
             if !part.is_empty() {
                 args_lines.push(part.to_string());
             }
@@ -147,10 +150,10 @@ mod tests {
     }
 
     #[test]
-    fn quoted_winws_path_merges_args_like_reference() {
+    fn quoted_winws_path_keeps_first_arg_clean() {
         let bat = "start \"zapret\" /low \"%BIN%winws.exe\" --wf-tcp=80,443";
         let p = parse_strategy_args(bat, &dir(), GameFilterMode::Disabled);
-        assert_eq!(p.args, vec![" --wf-tcp=80,443".to_string()]);
+        assert_eq!(p.args, vec!["--wf-tcp=80,443".to_string()]);
     }
 
     #[test]

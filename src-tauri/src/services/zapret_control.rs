@@ -1,10 +1,16 @@
-use crate::domain::strategy::{split_args, GameFilterMode};
+use crate::domain::strategy::GameFilterMode;
 use crate::errors::AppError;
+use crate::services::elevation::{ElevationPlan, ElevationReport};
 use crate::services::operations::{
     OperationError, OperationHandle, OperationManager, OperationStatus,
 };
-use crate::services::zapret::{parse_strategy_file, ProtectionState, ZapretService};
+use crate::services::process_scan;
+use crate::services::zapret::{
+    parse_strategy_file, ProtectionSnapshot, ProtectionState, ZapretService,
+};
+use crate::services::zapret_service;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,9 +20,12 @@ const WATCHDOG_MAX_ATTEMPTS: u32 = 3;
 const WATCHDOG_RESTART_DELAY: Duration = Duration::from_secs(2);
 const START_PROBE_DELAY: Duration = Duration::from_millis(1500);
 const SUPERVISOR_INTERVAL: Duration = Duration::from_millis(500);
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+const EXIT_WAIT: Duration = Duration::from_secs(6);
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(90);
 
-fn error_snapshot(e: AppError) -> crate::services::zapret::ProtectionSnapshot {
-    crate::services::zapret::ProtectionSnapshot {
+fn error_snapshot(e: AppError) -> ProtectionSnapshot {
+    ProtectionSnapshot {
         state: ProtectionState::Error,
         pid: None,
         detail: e.user_message,
@@ -34,6 +43,7 @@ struct ChildState {
 
 #[derive(Clone)]
 struct LaunchSpec {
+    strategy_value: String,
     strategy_path: PathBuf,
     version_dir: PathBuf,
     game_mode: GameFilterMode,
@@ -45,6 +55,7 @@ pub struct ZapretControl {
     child: tokio::sync::Mutex<ChildState>,
     last_launch: tokio::sync::Mutex<Option<LaunchSpec>>,
 
+    desired_active: AtomicBool,
     reconfigure_scheduled: AtomicBool,
 }
 
@@ -55,6 +66,7 @@ impl ZapretControl {
             status,
             child: tokio::sync::Mutex::new(ChildState::default()),
             last_launch: tokio::sync::Mutex::new(None),
+            desired_active: AtomicBool::new(false),
             reconfigure_scheduled: AtomicBool::new(false),
         }
     }
@@ -86,59 +98,100 @@ impl ZapretControl {
 
     pub async fn start(
         self: &Arc<Self>,
+        strategy_value: String,
         strategy_path: PathBuf,
         version_dir: PathBuf,
         game_mode: GameFilterMode,
-    ) -> Result<String, AppError> {
+    ) -> Result<ProtectionSnapshot, AppError> {
         let handle = self
             .operations
             .begin("protection_start", Some("winws"), false)
             .await?;
-        let id = handle.snapshot.borrow().id.to_string();
         let spec = LaunchSpec {
+            strategy_value,
             strategy_path,
             version_dir,
             game_mode,
         };
-        self.run_start(handle, spec).await;
-        Ok(id)
+        self.run_start(handle, spec).await
     }
 
-    async fn run_start(self: &Arc<Self>, handle: OperationHandle, spec: LaunchSpec) {
-        let snapshot = handle.snapshot.borrow().clone();
+    async fn run_start(
+        self: &Arc<Self>,
+        handle: OperationHandle,
+        spec: LaunchSpec,
+    ) -> Result<ProtectionSnapshot, AppError> {
+        let final_snapshot = handle.snapshot.borrow().clone();
         self.status.set_transition(true, "Запуск защиты…").await;
 
-        let result = self.try_spawn(&spec).await;
-
-        let mut final_snapshot = snapshot;
-        final_snapshot.revision += 1;
-        match result {
+        match self.launch(&spec).await {
             Ok(pid) => {
-                self.status.set_own_pid(Some(pid)).await;
-                let snap = self.status.refresh().await.unwrap_or_else(error_snapshot);
-                final_snapshot.status = OperationStatus::Succeeded;
-                final_snapshot.message = snap.detail;
+                self.status.set_own_pid(pid).await;
+                self.desired_active.store(true, Ordering::SeqCst);
                 {
                     let mut st = self.child.lock().await;
                     st.watchdog_attempts = 0;
                     st.stopping_manually = false;
                 }
                 *self.last_launch.lock().await = Some(spec);
+                self.status.service_status().invalidate();
+                let snap = self.status.refresh().await.unwrap_or_else(error_snapshot);
+                if snap.state != ProtectionState::Active {
+                    let err = AppError::new(
+                        "START_NOT_CONFIRMED",
+                        format!("Запуск не подтвердился: {}", snap.detail),
+                    );
+                    return Err(self.fail_start(final_snapshot, err).await);
+                }
+                let mut snapshot = final_snapshot;
+                snapshot.revision += 1;
+                snapshot.status = OperationStatus::Succeeded;
+                snapshot.message = snap.detail.clone();
                 self.status.notify(
                     "Защита запущена",
                     "Zapret работает: трафик обходит DPI-блокировки.",
                 );
+                self.operations.finish(snapshot, Some("winws")).await;
+                Ok(snap)
             }
-            Err(err) => {
-                final_snapshot.status = OperationStatus::Failed;
-                final_snapshot.message = err.user_message.clone();
-                final_snapshot.error = Some(err.into());
-                let _ = self.status.refresh().await;
-                self.status
-                    .notify("Защита не запустилась", &final_snapshot.message);
-            }
+            Err(err) => Err(self.fail_start(final_snapshot, err).await),
         }
-        self.operations.finish(final_snapshot, Some("winws")).await;
+    }
+
+    async fn fail_start(
+        self: &Arc<Self>,
+        mut snapshot: crate::services::operations::OperationSnapshot,
+        err: AppError,
+    ) -> AppError {
+        self.desired_active.store(false, Ordering::SeqCst);
+        snapshot.revision += 1;
+        snapshot.status = OperationStatus::Failed;
+        snapshot.message = err.user_message.clone();
+        snapshot.error = Some(err.clone().into());
+        let _ = self.status.refresh().await;
+        self.status
+            .notify("Защита не запустилась", &err.user_message);
+        self.operations.finish(snapshot, Some("winws")).await;
+        err
+    }
+
+    async fn launch(&self, spec: &LaunchSpec) -> Result<Option<u32>, AppError> {
+        let parsed = parse_strategy_file(&spec.strategy_path, &spec.version_dir, spec.game_mode)?;
+        if let Some(missing) = missing_strategy_file(&parsed.args) {
+            return Err(AppError::new(
+                "STRATEGY_FILE_MISSING",
+                format!("В стратегии не хватает файла: {missing}. Переустановите версию zapret"),
+            ));
+        }
+
+        let svc = self.status.service_status().get().await.unwrap_or_default();
+        if svc.installed {
+            let plan =
+                zapret_service::service_install_plan_for(&spec.version_dir, &spec.strategy_value)?;
+            run_service_plan(plan).await?;
+            return Ok(None);
+        }
+        self.try_spawn(spec).await.map(Some)
     }
 
     pub fn request_reconfigure(self: &Arc<Self>) {
@@ -160,16 +213,23 @@ impl ZapretControl {
 
     pub async fn reconfigure_with(
         self: &Arc<Self>,
+        strategy_value: String,
         strategy_path: PathBuf,
         version_dir: PathBuf,
         game_mode: GameFilterMode,
     ) -> Result<bool, AppError> {
         let spec = LaunchSpec {
+            strategy_value,
             strategy_path,
             version_dir,
             game_mode,
         };
-        let active = self.child.lock().await.pid.is_some();
+        let active = self
+            .status
+            .refresh()
+            .await
+            .map(|snap| snap.state == ProtectionState::Active)
+            .unwrap_or(false);
         *self.last_launch.lock().await = Some(spec);
         if !active {
             return Ok(false);
@@ -179,8 +239,8 @@ impl ZapretControl {
     }
 
     pub async fn reconfigure_now(self: &Arc<Self>) -> Result<(), AppError> {
-        let active = self.child.lock().await.pid.is_some();
-        if !active {
+        let current = self.status.refresh().await.unwrap_or_else(error_snapshot);
+        if current.state != ProtectionState::Active {
             return Ok(());
         }
         let Some(spec) = self.last_launch.lock().await.clone() else {
@@ -198,32 +258,31 @@ impl ZapretControl {
         self.status
             .set_transition(true, "Применяю настройки…")
             .await;
+        self.desired_active.store(true, Ordering::SeqCst);
 
-        {
-            let mut st = self.child.lock().await;
-            st.stopping_manually = true;
-            st.child = None;
-            if let Some(pid) = st.pid.take() {
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(0x0800_0000)
-                    .output()
-                    .await;
+        let svc = self.status.service_status().get().await.unwrap_or_default();
+        self.kill_child().await;
+        let result = if svc.installed {
+            match zapret_service::service_install_plan_for(&spec.version_dir, &spec.strategy_value)
+            {
+                Ok(plan) => run_service_plan(plan).await.map(|_| None),
+                Err(err) => Err(err),
             }
-        }
-        self.status.set_own_pid(None).await;
+        } else {
+            wait_winws_gone(EXIT_WAIT).await;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            self.try_spawn(&spec).await.map(Some)
+        };
 
-        tokio::time::sleep(Duration::from_millis(180)).await;
-
-        let result = self.try_spawn(&spec).await;
         snapshot.revision += 1;
         {
             let mut st = self.child.lock().await;
             st.stopping_manually = false;
         }
+        self.status.service_status().invalidate();
         match result {
             Ok(pid) => {
-                self.status.set_own_pid(Some(pid)).await;
+                self.status.set_own_pid(pid).await;
                 {
                     let mut st = self.child.lock().await;
                     st.watchdog_attempts = 0;
@@ -232,16 +291,19 @@ impl ZapretControl {
                 let snap = self.status.refresh().await.unwrap_or_else(error_snapshot);
                 snapshot.status = OperationStatus::Succeeded;
                 snapshot.message = format!("Настройки применены. {}", snap.detail);
+                self.operations.finish(snapshot, Some("winws")).await;
+                Ok(())
             }
             Err(err) => {
+                self.desired_active.store(false, Ordering::SeqCst);
                 snapshot.status = OperationStatus::Failed;
                 snapshot.message = err.user_message.clone();
-                snapshot.error = Some(err.into());
+                snapshot.error = Some(err.clone().into());
                 let _ = self.status.refresh().await;
+                self.operations.finish(snapshot, Some("winws")).await;
+                Err(err)
             }
         }
-        self.operations.finish(snapshot, Some("winws")).await;
-        Ok(())
     }
 
     async fn try_spawn(&self, spec: &LaunchSpec) -> Result<u32, AppError> {
@@ -250,6 +312,12 @@ impl ZapretControl {
             return Err(AppError::new(
                 "EXTERNAL_INSTANCE",
                 "Запущен внешний экземпляр Zapret. Остановите его или выберите его папку в настройках",
+            ));
+        }
+        if snap.state == ProtectionState::Active {
+            return Err(AppError::new(
+                "ALREADY_ACTIVE",
+                "Защита уже запущена. Остановите её перед повторным запуском",
             ));
         }
 
@@ -262,23 +330,28 @@ impl ZapretControl {
         }
 
         let mut cmd = Command::new(&parsed.bin_path);
-        cmd.args(split_args(&parsed.args.join(" ")))
-            .current_dir(&spec.version_dir)
+        let work_dir = parsed
+            .bin_path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| spec.version_dir.clone());
+        cmd.args(&parsed.args)
+            .current_dir(work_dir)
             .creation_flags(0x0800_0000)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let child = cmd.spawn().map_err(|e| {
             AppError::new("PROCESS_SPAWN_FAILED", "Не удалось запустить winws.exe")
                 .with_details(serde_json::json!({ "error": e.to_string() }))
         })?;
 
-        let pid = child.id();
+        let pid = child.id().expect("spawned child always has a pid");
         {
             let mut st = self.child.lock().await;
             st.child = Some(child);
-            st.pid = Some(pid.expect("spawned child always has a pid"));
+            st.pid = Some(pid);
         }
 
         tokio::time::sleep(START_PROBE_DELAY).await;
@@ -290,7 +363,7 @@ impl ZapretControl {
             }
         };
         if !still_alive {
-            let stderr_tail = self.drain_stderr().await;
+            let output = self.drain_output().await;
             let wd = crate::services::zapret::windivert_status()
                 .await
                 .unwrap_or_default();
@@ -299,31 +372,76 @@ impl ZapretControl {
             } else {
                 " Драйвер WinDivert не установлен. Проверьте диагностику."
             };
+            let reason = first_line(&output);
+            let message = if reason.is_empty() {
+                format!("winws.exe завершился сразу после запуска.{hint}")
+            } else {
+                format!("winws.exe завершился сразу после запуска: {reason}.{hint}")
+            };
             return Err(
-                AppError::new("START_FAILED", "winws.exe завершился сразу после запуска")
-                    .with_details(serde_json::json!({
-                        "stderr": stderr_tail,
-                        "windivertInstalled": wd.installed,
-                        "hint": hint
-                    })),
+                AppError::new("START_FAILED", message).with_details(serde_json::json!({
+                    "output": output,
+                    "windivertInstalled": wd.installed,
+                })),
             );
         }
-        Ok(pid.expect("spawned child always has a pid"))
+        Ok(pid)
     }
 
-    async fn drain_stderr(&self) -> String {
-        let mut st = self.child.lock().await;
-        let Some(child) = st.child.as_mut() else {
-            return String::new();
+    async fn drain_output(&self) -> String {
+        let mut child = {
+            let mut st = self.child.lock().await;
+            st.pid = None;
+            match st.child.take() {
+                Some(child) => child,
+                None => return String::new(),
+            }
         };
-        let mut buf = String::new();
-        if let Some(stderr) = child.stderr.as_mut() {
+
+        let mut stderr_text = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
             use tokio::io::AsyncReadExt;
-            let _ = stderr.read_to_string(&mut buf).await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                pipe.read_to_string(&mut stderr_text),
+            )
+            .await;
         }
-        st.child = None;
-        st.pid = None;
-        buf.chars().take(400).collect()
+        let mut stdout_text = String::new();
+        if stderr_text.trim().is_empty() {
+            if let Some(mut pipe) = child.stdout.take() {
+                use tokio::io::AsyncReadExt;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    pipe.read_to_string(&mut stdout_text),
+                )
+                .await;
+            }
+        }
+
+        let text = if stderr_text.trim().is_empty() {
+            stdout_text
+        } else {
+            stderr_text
+        };
+        crate::services::process_runner::decode_output(text.as_bytes())
+            .chars()
+            .take(400)
+            .collect()
+    }
+
+    async fn kill_child(&self) {
+        let pid = {
+            let mut st = self.child.lock().await;
+            st.stopping_manually = true;
+            let pid = st.pid.take();
+            st.child = None;
+            pid
+        };
+        if let Some(pid) = pid {
+            kill_process(pid).await;
+        }
+        self.status.set_own_pid(None).await;
     }
 
     async fn on_child_exit(self: Arc<Self>, pid: u32) {
@@ -333,6 +451,7 @@ impl ZapretControl {
         let attempts = self.child.lock().await.watchdog_attempts;
 
         let should_watchdog = !was_manual
+            && self.desired_active.load(Ordering::SeqCst)
             && snap.state != ProtectionState::ExternalInstance
             && attempts < WATCHDOG_MAX_ATTEMPTS;
 
@@ -343,13 +462,16 @@ impl ZapretControl {
                 let this = self.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(WATCHDOG_RESTART_DELAY).await;
+                    if !this.desired_active.load(Ordering::SeqCst) {
+                        return;
+                    }
                     tracing::warn!(pid, "watchdog: перезапуск winws после неожиданного выхода");
                     if let Ok(handle) = this
                         .operations
                         .begin("protection_watchdog_restart", Some("winws"), false)
                         .await
                     {
-                        this.run_start(handle, spec).await;
+                        let _ = this.run_start(handle, spec).await;
                     }
                 });
             }
@@ -358,57 +480,212 @@ impl ZapretControl {
         }
     }
 
-    pub async fn stop(self: &Arc<Self>) -> Result<String, AppError> {
+    pub async fn stop(self: &Arc<Self>) -> Result<ProtectionSnapshot, AppError> {
         let handle = self
             .operations
             .begin("protection_stop", Some("winws"), false)
             .await?;
-        let id = handle.snapshot.borrow().id.to_string();
-        let snapshot = handle.snapshot.borrow().clone();
+        self.desired_active.store(false, Ordering::SeqCst);
+        let mut final_snapshot = handle.snapshot.borrow().clone();
         self.status.set_transition(false, "Остановка защиты…").await;
 
+        let current = self.status.refresh().await.unwrap_or_else(error_snapshot);
+        if current.state == ProtectionState::ExternalInstance {
+            final_snapshot.revision += 1;
+            final_snapshot.status = OperationStatus::Succeeded;
+            final_snapshot.message = current.detail.clone();
+            self.operations.finish(final_snapshot, Some("winws")).await;
+            return Ok(current);
+        }
+
+        self.kill_child().await;
+
+        self.status.service_status().invalidate();
+        let svc = self.status.service_status().get().await.unwrap_or_default();
+        let mut service_error = None;
+        if svc.running {
+            if let Err(err) = run_service_plan(zapret_service::service_stop_plan()).await {
+                service_error = Some(err);
+            }
+        }
+        self.status.service_status().invalidate();
+        wait_winws_gone(EXIT_WAIT).await;
         {
             let mut st = self.child.lock().await;
-            st.stopping_manually = true;
-            if let Some(pid) = st.pid.take() {
-                let kill = Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/T", "/F"])
-                    .creation_flags(0x0800_0000)
-                    .output();
-                if let Ok(out) = kill.await {
-                    if !out.status.success() {
-                        tracing::warn!(pid, "taskkill вернул неуспех при остановке");
-                    }
-                }
-            }
-            st.child = None;
+            st.stopping_manually = false;
         }
-        self.status.set_own_pid(None).await;
-        let snap = self.status.refresh().await.unwrap_or_else(error_snapshot);
 
-        let svc = self.status.service_status().get().await.unwrap_or_default();
-        let mut final_snapshot = snapshot;
+        let snap = self.status.refresh().await.unwrap_or_else(error_snapshot);
         final_snapshot.revision += 1;
-        if svc.installed && svc.running {
-            final_snapshot.status = OperationStatus::Failed;
-            final_snapshot.message = "Служба автозапуска zapret всё ещё активна. Остановите службу на странице «Служба и автозапуск»".to_string();
-            final_snapshot.error = Some(OperationError::new(
-                "SERVICE_RUNNING",
-                "Служба zapret активна и требует остановки с правами администратора",
-            ));
-            self.status.notify(
-                "Защита не остановлена",
-                "Служба автозапуска zapret всё ещё работает. Остановите её в Control.",
-            );
-        } else {
+
+        if snap.state == ProtectionState::Stopped {
             final_snapshot.status = OperationStatus::Succeeded;
-            final_snapshot.message = snap.detail;
+            final_snapshot.message = snap.detail.clone();
+            self.operations.finish(final_snapshot, Some("winws")).await;
             self.status.notify(
                 "Защита остановлена",
                 "Zapret больше не перехватывает трафик.",
             );
+            return Ok(snap);
         }
+
+        let err = service_error.unwrap_or_else(|| {
+            AppError::new(
+                "STOP_FAILED",
+                format!("Защита не остановлена: {}", snap.detail),
+            )
+        });
+        final_snapshot.status = OperationStatus::Failed;
+        final_snapshot.message = err.user_message.clone();
+        final_snapshot.error = Some(OperationError::from(err.clone()));
         self.operations.finish(final_snapshot, Some("winws")).await;
-        Ok(id)
+        self.status
+            .notify("Защита не остановлена", &err.user_message);
+        Err(err)
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+fn missing_strategy_file(args: &[String]) -> Option<String> {
+    const FILE_OPTIONS: [&str; 4] = [
+        "--hostlist",
+        "--hostlist-exclude",
+        "--ipset",
+        "--ipset-exclude",
+    ];
+    for arg in args {
+        let Some((key, value)) = arg.split_once('=') else {
+            continue;
+        };
+        if !FILE_OPTIONS.contains(&key) || value.is_empty() {
+            continue;
+        }
+        let absolute = value.starts_with("\\\\")
+            || (value.len() > 2 && value.as_bytes()[1] == b':' && value.as_bytes()[2] == b'\\');
+        if !absolute {
+            continue;
+        }
+        if !std::path::Path::new(value).is_file() {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+async fn kill_process(pid: u32) {
+    let result = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+
+    match tokio::time::timeout(KILL_TIMEOUT, result).await {
+        Ok(Ok(status)) if !status.success() => {
+            tracing::warn!(pid, code = ?status.code(), "taskkill не завершил процесс");
+        }
+        Ok(Err(error)) => tracing::warn!(pid, error = %error, "не удалось запустить taskkill"),
+        Err(_) => tracing::warn!(pid, "taskkill не уложился в таймаут"),
+        _ => {}
+    }
+}
+
+async fn wait_winws_gone(timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !process_scan::running("winws") {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn run_service_plan(plan: ElevationPlan) -> Result<(), AppError> {
+    let description = plan.description.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        crate::services::elevation::run_elevated(&plan, SERVICE_TIMEOUT)
+    })
+    .await
+    .map_err(|e| {
+        AppError::new("INTERNAL", "Сбой задачи управления службой zapret")
+            .with_details(serde_json::json!({ "error": e.to_string() }))
+    })??;
+
+    if report.ok {
+        return Ok(());
+    }
+    Err(service_report_error(&description, &report))
+}
+
+fn service_report_error(description: &str, report: &ElevationReport) -> AppError {
+    let reason = report
+        .steps
+        .iter()
+        .find(|step| !step.ok && !step.ignored)
+        .and_then(|step| step.output_tail.clone())
+        .or_else(|| report.error.clone())
+        .unwrap_or_else(|| "неизвестная ошибка".to_string());
+    AppError::new(
+        "SERVICE_OPERATION_FAILED",
+        format!("{description} не выполнена: {reason}"),
+    )
+    .with_details(serde_json::json!({
+        "report": serde_json::to_value(report).unwrap_or_default(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_line_skips_blank_lines() {
+        assert_eq!(first_line("\r\n  error: boom \r\nmore"), "error: boom");
+        assert_eq!(first_line("   \r\n"), "");
+    }
+
+    #[test]
+    fn missing_strategy_file_flags_absolute_paths_only() {
+        let missing = vec!["--hostlist=C:\\definitely\\missing-file.txt".to_string()];
+        assert!(missing_strategy_file(&missing).is_some());
+        let relative = vec!["--hostlist=list-general.txt".to_string()];
+        assert!(missing_strategy_file(&relative).is_none());
+        let other = vec!["--dpi-desync=fake".to_string(), "--wf-tcp=443".to_string()];
+        assert!(missing_strategy_file(&other).is_none());
+    }
+
+    #[test]
+    fn service_report_error_surfaces_failed_step() {
+        let report = ElevationReport {
+            ok: false,
+            error: Some("STEP_FAILED".into()),
+            steps: vec![crate::services::elevation::StepReport {
+                action: "service_start".into(),
+                ok: false,
+                exit_code: Some(0),
+                output_tail: Some("процесс службы завершился сразу после запуска".into()),
+                reason: None,
+                ignored: false,
+            }],
+        };
+        let error = service_report_error("Установка службы", &report);
+        assert_eq!(error.code, "SERVICE_OPERATION_FAILED");
+        assert!(error
+            .user_message
+            .contains("завершился сразу после запуска"));
     }
 }

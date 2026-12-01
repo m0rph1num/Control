@@ -310,7 +310,7 @@ pub async fn apply(
     let game_mode = crate::storage::settings::game_filter_mode(&dir);
     let live = state
         .control
-        .reconfigure_with(strategy_path, dir, game_mode)
+        .reconfigure_with(profile.strategy.clone(), strategy_path, dir, game_mode)
         .await?;
     Ok(AppliedProfile {
         strategy: profile.strategy.clone(),

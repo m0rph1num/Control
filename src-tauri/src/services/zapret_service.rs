@@ -172,6 +172,17 @@ pub fn service_install_plan_for(
     })
 }
 
+pub fn service_stop_plan() -> ElevationPlan {
+    ElevationPlan {
+        plan_version: crate::services::elevation::PLAN_VERSION,
+        description: "Остановка службы zapret".into(),
+        steps: vec![ElevationStep {
+            action: "service_stop".into(),
+            params: serde_json::json!({ "name": ZAPRET_SERVICE_NAME }),
+        }],
+    }
+}
+
 pub fn service_remove_plan() -> ElevationPlan {
     ElevationPlan {
         plan_version: crate::services::elevation::PLAN_VERSION,

@@ -125,6 +125,11 @@ async fn start_protection(state: &Arc<AppState>) -> Result<(), crate::errors::Ap
         .ok_or_else(|| crate::errors::AppError::new("NO_STRATEGIES", "Стратегии не найдены"))?
         .clone();
     let game_mode = crate::storage::settings::game_filter_mode(&dir);
+    let strategy_value = strategy.value;
     let path = strategy.path;
-    state.control.start(path, dir, game_mode).await.map(|_| ())
+    state
+        .control
+        .start(strategy_value, path, dir, game_mode)
+        .await
+        .map(|_| ())
 }

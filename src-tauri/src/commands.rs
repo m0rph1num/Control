@@ -80,15 +80,20 @@ pub async fn windivert_status() -> Result<crate::services::service_query::Servic
 pub async fn protection_start(
     state: State<'_, Arc<AppState>>,
     strategy_value: String,
-) -> Result<String, AppError> {
+) -> Result<ProtectionSnapshot, AppError> {
     let (strategy_path, dir, game_mode) = resolve_strategy(&state, &strategy_value).await?;
 
     persist_last_strategy(&state, &strategy_value).await;
-    let result = state.control.start(strategy_path, dir, game_mode).await;
+    let result = state
+        .control
+        .start(strategy_value.clone(), strategy_path, dir, game_mode)
+        .await;
     match &result {
-        Ok(detail) => {
-            tracing::info!(strategy = %strategy_value, detail = %detail, "защита запущена")
-        }
+        Ok(snap) => tracing::info!(
+            strategy = %strategy_value,
+            detail = %snap.detail,
+            "защита запущена"
+        ),
         Err(error) => tracing::warn!(
             strategy = %strategy_value,
             error = %error.user_message,
@@ -107,7 +112,7 @@ pub async fn protection_apply(
     persist_last_strategy(&state, &strategy_value).await;
     let result = state
         .control
-        .reconfigure_with(strategy_path, dir, game_mode)
+        .reconfigure_with(strategy_value.clone(), strategy_path, dir, game_mode)
         .await;
     match &result {
         Ok(live) => tracing::info!(
@@ -188,10 +193,12 @@ async fn persist_last_strategy(state: &AppState, value: &str) {
 }
 
 #[tauri::command]
-pub async fn protection_stop(state: State<'_, Arc<AppState>>) -> Result<String, AppError> {
+pub async fn protection_stop(
+    state: State<'_, Arc<AppState>>,
+) -> Result<ProtectionSnapshot, AppError> {
     let result = state.control.stop().await;
     match &result {
-        Ok(detail) => tracing::info!(detail = %detail, "защита остановлена"),
+        Ok(snap) => tracing::info!(detail = %snap.detail, "защита остановлена"),
         Err(error) => tracing::warn!(error = %error.user_message, "не удалось остановить защиту"),
     }
     result
@@ -980,7 +987,7 @@ async fn live_apply_current_strategy(state: &Arc<AppState>) -> Result<bool, AppE
     let game_mode = crate::storage::settings::game_filter_mode(&dir);
     state
         .control
-        .reconfigure_with(chosen.path.clone(), dir, game_mode)
+        .reconfigure_with(chosen.value.clone(), chosen.path.clone(), dir, game_mode)
         .await
 }
 
@@ -1290,10 +1297,18 @@ pub async fn advisor_apply(
     persist_last_strategy(&state, &strategy_value).await;
     let live_applied = state
         .control
-        .reconfigure_with(strategy_path.clone(), dir.clone(), game_mode)
+        .reconfigure_with(
+            strategy_value.clone(),
+            strategy_path.clone(),
+            dir.clone(),
+            game_mode,
+        )
         .await?;
     if !live_applied {
-        state.control.start(strategy_path, dir, game_mode).await?;
+        state
+            .control
+            .start(strategy_value.clone(), strategy_path, dir, game_mode)
+            .await?;
     }
     Ok(AdvisorApplyResult {
         strategy: strategy_value,

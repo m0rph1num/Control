@@ -427,21 +427,21 @@ export const demoApi = {
   startupFlags: async (): Promise<StartupFlags> => ({ minimized: false }),
   protectionStatus: async (): Promise<ProtectionSnapshot> => protection,
   protectionSnapshot: async (): Promise<ProtectionSnapshot> => protection,
-  protectionStart: async (strategyValue: string): Promise<string> => {
+  protectionStart: async (strategyValue: string): Promise<ProtectionSnapshot> => {
     setProtection("starting", `Запуск: ${strategyValue} (демо)`);
-    const id = await runOp(
+    await runOp(
       "protection_start",
       async () => undefined,
       { cancelable: true, steps: 10, stepMs: 250 },
     );
     setProtection("active", "winws.exe работает (демо)");
-    return id;
+    return protection;
   },
-  protectionStop: async (): Promise<string> => {
+  protectionStop: async (): Promise<ProtectionSnapshot> => {
     setProtection("stopping", "Остановка (демо)");
-    const id = await runOp("protection_stop", async () => undefined, { steps: 8, stepMs: 150 });
+    await runOp("protection_stop", async () => undefined, { steps: 8, stepMs: 150 });
     setProtection("stopped", "Защита остановлена (демо)");
-    return id;
+    return protection;
   },
   protectionApply: async (strategyValue: string): Promise<boolean> => {
     if (protection.state !== "active") return false;
